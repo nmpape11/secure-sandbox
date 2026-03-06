@@ -1,5 +1,5 @@
-SRC = src/main.c
-OBJ = build/main.o
+SRC = src/main.c src/rootfs.c
+OBJ = build/main.o build/rootfs.o
 
 TARGET = bin/app
 
@@ -9,7 +9,7 @@ $(TARGET): $(OBJ)
 	gcc $(OBJ) -o $(TARGET)
 
 build/%.o: src/%.c
-	gcc -c $< -o $@
+	gcc -Iinclude -c $< -o $@
 
 clean:
 	rm -rf build/*.o bin/app

@@ -1,7 +1,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "rootfs.h"
+
 int main() {
-    printf("Hello, World!\n");
+    validate_rootfs("");
     return 0;
 }
