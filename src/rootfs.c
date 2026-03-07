@@ -38,5 +38,40 @@ int validate_rootfs(const char *rootfs_path) {
     return 0;
 }
 
+int setup_rootfs(const char *rootfs_path) {
+    if (validate_rootfs(rootfs_path) == -1) {
+        fprintf(stderr, "setup_rootfs: rootfs validation failed\n");
+        return -1;
+    }
 
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) == -1) {
+        fprintf(stderr, "setup_rootfs: failed to make mounts private: %s\n",
+                strerror(errno));
+        return -1;
+    }
+
+    return 0;
+}
+
+int enter_rootfs(const char *rootfs_path)
+{
+    if (validate_rootfs(rootfs_path) == -1) {
+        fprintf(stderr, "enter_rootfs: rootfs validation failed\n");
+        return -1;
+    }
+
+    if (chroot(rootfs_path) == -1) {
+        fprintf(stderr, "enter_rootfs: chroot failed for '%s': %s\n",
+                rootfs_path, strerror(errno));
+        return -1;
+    }
+
+    if (chdir("/") == -1) {
+        fprintf(stderr, "enter_rootfs: chdir to new root failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+
+    return 0;
+}
 

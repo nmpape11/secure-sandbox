@@ -1,15 +1,15 @@
-SRC = src/main.c src/rootfs.c
-OBJ = build/main.o build/rootfs.o
+SRC = $(wildcard src/*.c)
+OBJ = $(patsubst src/%.c, build/%.o, $(SRC))
 
-TARGET = bin/app
+all: bin/app
 
-all: $(TARGET)
-
-$(TARGET): $(OBJ)
-	gcc $(OBJ) -o $(TARGET)
+bin/app: $(OBJ)
+	mkdir -p bin
+	gcc $(OBJ) -o $@
 
 build/%.o: src/%.c
+	mkdir -p build
 	gcc -Iinclude -c $< -o $@
 
 clean:
-	rm -rf build/*.o bin/app
+	rm -rf build bin
