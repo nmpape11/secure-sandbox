@@ -1,3 +1,6 @@
 # Compiled files
 bin/*
 build/*
+tests/cs485_sandbox_test_suite/bin/*
+rootfs/bin/*
+rootfs/*
