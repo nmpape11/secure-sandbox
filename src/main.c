@@ -4,17 +4,18 @@
 #include <sys/stat.h>
 
 #include "rootfs.h"
+#include "sandbox.h"
 
 int main(void)
 {
     const char *rootfs_path = "/home/pentdr/NJIT/SPRING26/CS485/secure-sandbox/rootfs";
     char cwd[PATH_MAX];
 
-    if (validate_rootfs(rootfs_path) == -1) {
-        fprintf(stderr, "validate_rootfs failed\n");
+    if (sandbox_create(rootfs_path) == -1) {
+        fprintf(stderr, "sandbox_create failed\n");
         return 1;
     }
-    printf("validate_rootfs succeeded\n");
+    printf("sandbox_create succeeded\n");
 
     if (setup_rootfs(rootfs_path) == -1) {
         fprintf(stderr, "setup_rootfs failed\n");
@@ -47,7 +48,7 @@ int main(void)
         fprintf(stderr, "cleanup_rootfs failed\n");
         return 1;
     }
-    printf("cleanup_rootfs succeeded\n");
+    printf("cleanup_rootfs succeeded\n");    
     
     return 0;
 }
