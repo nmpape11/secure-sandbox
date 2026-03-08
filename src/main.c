@@ -1,11 +1,13 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <limits.h>
+#include <sys/stat.h>
 
 #include "rootfs.h"
 
-int main(void) {
-    const char *rootfs_path = "./rootfs";
+int main(void)
+{
+    const char *rootfs_path = "/home/pentdr/NJIT/SPRING26/CS485/secure-sandbox/rootfs";
     char cwd[PATH_MAX];
 
     if (validate_rootfs(rootfs_path) == -1) {
@@ -30,8 +32,22 @@ int main(void) {
         perror("getcwd");
         return 1;
     }
-
     printf("cwd after enter_rootfs: %s\n", cwd);
 
+    if (mount_special_filesystems() == -1) {
+        fprintf(stderr, "mount_special_filesystems failed\n");
+        return 1;
+    }
+    printf("mount_special_filesystems succeeded\n");
+
+    printf("Sleep to verify proc mount is successful\n");
+    sleep(30);
+
+    if (cleanup_rootfs() == -1) {
+        fprintf(stderr, "cleanup_rootfs failed\n");
+        return 1;
+    }
+    printf("cleanup_rootfs succeeded\n");
+    
     return 0;
 }

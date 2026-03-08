@@ -53,8 +53,7 @@ int setup_rootfs(const char *rootfs_path) {
     return 0;
 }
 
-int enter_rootfs(const char *rootfs_path)
-{
+int enter_rootfs(const char *rootfs_path) {
     if (validate_rootfs(rootfs_path) == -1) {
         fprintf(stderr, "enter_rootfs: rootfs validation failed\n");
         return -1;
@@ -75,3 +74,22 @@ int enter_rootfs(const char *rootfs_path)
     return 0;
 }
 
+int mount_special_filesystems(void) {
+    if (mount("proc", "/proc", "proc", 0, NULL) == -1) {
+        fprintf(stderr, "mount_special_filesystems: failed to mount /proc: %s\n",
+                strerror(errno));
+        return -1;
+    }
+
+    return 0;
+}
+
+int cleanup_rootfs(void) {
+    if (umount2("/proc", 0) == -1) {
+        fprintf(stderr, "cleanup_rootfs: failed to unmount /proc: %s\n",
+                strerror(errno));
+        return -1;
+    }
+
+    return 0;
+}
