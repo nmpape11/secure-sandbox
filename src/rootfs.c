@@ -56,6 +56,22 @@ int setup_rootfs(const char *rootfs_path) {
     char path[PATH_MAX];
     char resolved[PATH_MAX];
 
+    if (rootfs_path == NULL || rootfs_path[0] == '\0') {
+        fprintf(stderr, "setup_rootfs: rootfs path is NULL or empty\n");
+        return -1;
+    }
+
+    /*
+     * Bootstrap the top-level rootfs directory if it does not exist yet.
+     * This allows `create` to initialize a fresh rootfs at an arbitrary
+     * path rather than requiring the user to mkdir it first.
+     */
+    if (mkdir(rootfs_path, 0755) == -1 && errno != EEXIST) {
+        fprintf(stderr, "setup_rootfs: mkdir '%s' failed: %s\n",
+                rootfs_path, strerror(errno));
+        return -1;
+    }
+
     if (validate_rootfs(rootfs_path) == -1) {
         fprintf(stderr, "setup_rootfs: rootfs validation failed\n");
         return -1;

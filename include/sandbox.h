@@ -29,14 +29,15 @@ int sandbox_run(const char *rootfs_path, char *const argv[]);
 
 
 /*
- * Terminates a running sandbox process.
- * This function sends a termination signal to the sandboxed process
- * identified by the provided PID.
+ * Terminates a running sandbox process and cleans up the rootfs.
+ * The running sandbox PID is read from the internal pidfile; the
+ * rootfs path is required so per-sandbox directories created during
+ * setup can be removed.
  *
  * Returns:
  *   0 on success
  *  -1 on failure
  */
-int sandbox_terminate(pid_t pid);
+int sandbox_terminate(const char *rootfs_path);
 
 #endif

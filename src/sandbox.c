@@ -19,7 +19,6 @@
 #include "rootfs.h"
 
 #define PIDFILE "/tmp/sandbox.pid"
-#define ROOTFS_PATH "/home/pentdr/NJIT/SPRING26/CS485/secure-sandbox/rootfs"
 
 static pid_t sandbox_pid = -1;
 
@@ -159,16 +158,20 @@ int sandbox_run(const char *rootfs_path, char *const argv[]) {
     return -1;
 }
 
-int sandbox_terminate(pid_t pid) {
+int sandbox_terminate(const char *rootfs_path) {
+    pid_t pid;
     int status;
 
-    if (pid <= 0) {
-        pid = read_pidfile();
-        if (pid == -1) {
-            /* No running sandbox — still attempt rootfs cleanup */
-            fprintf(stderr, "sandbox_terminate: no running sandbox, cleaning up rootfs\n");
-            goto cleanup;
-        }
+    if (rootfs_path == NULL || rootfs_path[0] == '\0') {
+        fprintf(stderr, "sandbox_terminate: rootfs path is invalid\n");
+        return -1;
+    }
+
+    pid = read_pidfile();
+    if (pid == -1) {
+        /* No running sandbox — still attempt rootfs cleanup */
+        fprintf(stderr, "sandbox_terminate: no running sandbox, cleaning up rootfs\n");
+        goto cleanup;
     }
 
     if (kill(pid, SIGKILL) == -1) {
@@ -210,7 +213,7 @@ cleanup:;
 
     for (int i = 0; entries[i] != NULL; i++) {
         char path[PATH_MAX + 32];
-        snprintf(path, sizeof(path), "%s/%s", ROOTFS_PATH, entries[i]);
+        snprintf(path, sizeof(path), "%s/%s", rootfs_path, entries[i]);
 
         struct stat st;
         if (stat(path, &st) == -1) continue;
