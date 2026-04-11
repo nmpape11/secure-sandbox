@@ -46,6 +46,30 @@ int mount_special_filesystems(void);
 
 
 /*
+ * Hardens the /proc mount by bind-mounting a mode-0000 sentinel file
+ * over kernel-info entries that a sandboxed program should not be
+ * able to read or write:
+ *
+ *   /proc/kcore          — kernel memory image
+ *   /proc/kmsg           — kernel log ring buffer
+ *   /proc/keys           — kernel keyring contents
+ *   /proc/sched_debug    — scheduler internals
+ *   /proc/timer_list     — per-CPU timer internals
+ *   /proc/latency_stats  — scheduler latency stats
+ *   /proc/sysrq-trigger  — writable kernel action trigger
+ *
+ * Must be called AFTER mount_special_filesystems() (so /proc and /dev
+ * are mounted) and BEFORE drop_capabilities() (so we still have
+ * CAP_SYS_ADMIN to perform the bind mounts).
+ *
+ * Returns:
+ *   0 on success
+ *  -1 on failure
+ */
+int harden_proc(void);
+
+
+/*
  * Cleans up mounted filesystems when the sandbox exits.
  *
  * Returns:
