@@ -3,9 +3,14 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
+#include <unistd.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <seccomp.h>
+#include <linux/capability.h>
+#include <linux/securebits.h>
 
 #include "sandbox_limits.h"
 
@@ -248,5 +253,124 @@ int apply_seccomp(void) {
     }
 
     seccomp_release(ctx);
+    return 0;
+}
+
+
+/*
+ * ============================================================
+ * drop_capabilities — strip all Linux capabilities from the child
+ * ============================================================
+ *
+ * The sandbox is launched as root because clone(CLONE_NEWNS|...),
+ * pivot_root, mknod, and mount() all require CAP_SYS_ADMIN.  Once
+ * the rootfs is set up and the child is ready to run the user
+ * program, we no longer need any of those privileges.
+ *
+ * Dropping capabilities from a uid-0 process requires care: by
+ * default the kernel re-grants all capabilities to uid 0 on every
+ * execve() unless SECBIT_NOROOT is set in the securebits.  So the
+ * correct sequence is:
+ *
+ *   1. prctl(PR_SET_SECUREBITS, SECBIT_NOROOT | SECBIT_NOROOT_LOCKED)
+ *        — disable automatic cap regrant for uid 0 and lock that
+ *          decision so the child cannot undo it.
+ *   2. prctl(PR_CAPBSET_DROP, cap) for every cap 0..CAP_LAST_CAP
+ *        — empty the bounding set so even execve of a file with
+ *          file capabilities cannot gain privileges.
+ *   3. prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, ...)
+ *        — clear the ambient set on kernels that support it.
+ *   4. capset() with zeroed permitted/effective/inheritable sets
+ *        — drop the active capabilities held by this process right now.
+ *
+ * After this returns, the child runs with zero caps in every set
+ * and the locked securebits prevent regaining any via exec.  The
+ * uid is still 0, but the kernel treats it as unprivileged.
+ */
+int drop_capabilities(void) {
+    /* Step 1: set and lock SECBIT_NOROOT so uid 0 no longer gets
+     * automatic capabilities on execve. */
+    unsigned long secbits =
+        SECBIT_NOROOT            | SECBIT_NOROOT_LOCKED |
+        SECBIT_NO_SETUID_FIXUP   | SECBIT_NO_SETUID_FIXUP_LOCKED |
+        SECBIT_KEEP_CAPS_LOCKED;
+    if (prctl(PR_SET_SECUREBITS, secbits, 0, 0, 0) == -1) {
+        fprintf(stderr, "drop_capabilities: PR_SET_SECUREBITS failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+
+    /* Step 2: drop bounding set.
+     *
+     * CAP_LAST_CAP varies by kernel (currently ~40 on modern Linux) and
+     * the header-defined value may be stale if built on an older distro.
+     * Iterate generously and stop on EINVAL (= "no such cap number"). */
+    for (int cap = 0; cap < 64; cap++) {
+        if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) == -1) {
+            if (errno == EINVAL) break;   /* walked past CAP_LAST_CAP */
+            fprintf(stderr,
+                    "drop_capabilities: PR_CAPBSET_DROP(%d) failed: %s\n",
+                    cap, strerror(errno));
+            return -1;
+        }
+    }
+
+    /* Step 3: clear ambient set.
+     *
+     * PR_CAP_AMBIENT was added in Linux 4.3.  On older kernels this
+     * prctl returns EINVAL, which we silently tolerate — nothing to
+     * clear on a kernel that doesn't have an ambient set. */
+    if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) == -1) {
+        if (errno != EINVAL) {
+            fprintf(stderr,
+                    "drop_capabilities: PR_CAP_AMBIENT_CLEAR_ALL failed: %s\n",
+                    strerror(errno));
+            return -1;
+        }
+    }
+
+    /* Step 4: drop permitted/effective/inheritable via capset(2).
+     *
+     * _LINUX_CAPABILITY_VERSION_3 uses two 32-bit data words per set;
+     * zeroing every word drops every capability. pid=0 means "self". */
+    struct __user_cap_header_struct hdr = {
+        .version = _LINUX_CAPABILITY_VERSION_3,
+        .pid     = 0,
+    };
+    struct __user_cap_data_struct data[2];
+    memset(data, 0, sizeof(data));
+
+    if (syscall(SYS_capset, &hdr, data) == -1) {
+        fprintf(stderr, "drop_capabilities: capset failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+
+    return 0;
+}
+
+
+/*
+ * ============================================================
+ * set_no_new_privs — PR_SET_NO_NEW_PRIVS
+ * ============================================================
+ *
+ * After this prctl, the process and all its descendants cannot gain
+ * new privileges via setuid/setgid bits on exec'd binaries or via
+ * file capabilities (xattrs). This is required before loading a
+ * seccomp BPF filter from a non-CAP_SYS_ADMIN process — which is
+ * exactly our situation after drop_capabilities().
+ *
+ * It also closes the bypass where a sandboxed program could re-
+ * escalate by execve'ing a setuid helper on the rootfs.
+ *
+ * Called between drop_capabilities() and apply_seccomp().
+ */
+int set_no_new_privs(void) {
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1) {
+        fprintf(stderr, "set_no_new_privs: prctl(PR_SET_NO_NEW_PRIVS) failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
     return 0;
 }
