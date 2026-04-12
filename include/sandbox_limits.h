@@ -9,16 +9,21 @@
  *
  *   1. apply_rlimits()       — resource caps (CPU, memory, processes,
  *                              file descriptors, file size, core dumps)
- *   2. drop_capabilities()   — clear the Linux capability sets so the
- *                              sandboxed program runs as effectively
- *                              unprivileged even though we started as root
- *   3. set_no_new_privs()    — prevents any later setuid/setcap exec from
+ *   2. drop_capabilities()   — clear the bounding and ambient capability
+ *                              sets while CAP_SETPCAP is still held
+ *   3. switch_to_nobody()    — setgroups/setgid/setuid to 65534; this
+ *                              triggers the kernel's uid-change fixup
+ *                              which clears the remaining active cap
+ *                              sets, and — critically — makes the
+ *                              RLIMIT_NPROC cap from sandbox_limits
+ *                              actually take effect (uid 0 is exempt)
+ *   4. set_no_new_privs()    — prevents any later setuid/setcap exec from
  *                              regaining privilege; required before loading
  *                              a seccomp filter from an unprivileged process
- *   4. apply_seccomp()       — install the allowlist BPF filter that
+ *   5. apply_seccomp()       — install the allowlist BPF filter that
  *                              blocks dangerous syscalls with EPERM
  *
- * Steps 1–4 must be the last thing the sandbox does in the child before
+ * Steps 1–5 must be the last thing the sandbox does in the child before
  * handing control to the user program via execve().
  *
  * The SANDBOX_* constants below are the numeric values used by
@@ -76,25 +81,48 @@ int apply_rlimits(void);
 
 
 /*
- * Drops all Linux capabilities from the calling process by clearing
- * the permitted, effective, and inheritable capability sets and
- * dropping every capability from the bounding set. After this call
- * the process cannot perform any privileged operation (mount,
- * ptrace, raw sockets, module load, etc.) even if it was started as
- * root — which the sandbox is, because it needs CAP_SYS_ADMIN for
- * clone/pivot_root/mount during setup.
+ * Clears the bounding and ambient capability sets of the calling
+ * process. The active permitted/effective/inheritable sets are NOT
+ * touched here — they are cleared automatically by the kernel when
+ * switch_to_nobody() calls setuid(65534) immediately afterwards.
  *
- * This is the primary mechanism by which the sandboxed program is
- * made unprivileged. seccomp is the second line of defense.
+ * This split is necessary because capset() would drop CAP_SETUID
+ * and CAP_SETGID, which switch_to_nobody() needs to call setgid
+ * and setuid. By clearing only bounding+ambient here, we preserve
+ * the ability to transition uids and let the kernel's uid-change
+ * fixup do the active-set cleanup for us.
  *
- * Must be called in the child process after apply_rlimits() and
- * before set_no_new_privs() / apply_seccomp().
+ * Must be called after apply_rlimits() and before switch_to_nobody().
  *
  * Returns:
  *   0 on success
  *  -1 on failure
  */
 int drop_capabilities(void);
+
+
+/*
+ * Transitions the calling process from uid/gid 0 to uid/gid 65534
+ * ("nobody") via setgroups(0, NULL) + setgid(65534) + setuid(65534).
+ *
+ * Two effects:
+ *
+ *   1. The kernel's uid-change fixup clears the permitted, effective,
+ *      and ambient capability sets — completing the capability-strip
+ *      started by drop_capabilities().
+ *
+ *   2. RLIMIT_NPROC (and any other uid-gated rlimit) finally begins
+ *      to apply. The Linux kernel skips RLIMIT_NPROC enforcement for
+ *      real uid 0, so without this transition the process limit from
+ *      sandbox_limits.h has no observable effect.
+ *
+ * Must be called after drop_capabilities() and before set_no_new_privs().
+ *
+ * Returns:
+ *   0 on success
+ *  -1 on failure
+ */
+int switch_to_nobody(void);
 
 
 /*

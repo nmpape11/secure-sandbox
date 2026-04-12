@@ -4,13 +4,14 @@
 #include <string.h>
 #include <errno.h>
 #include <unistd.h>
+#include <grp.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <sys/types.h>
 #include <seccomp.h>
 #include <linux/capability.h>
-#include <linux/securebits.h>
 
 #include "sandbox_limits.h"
 
@@ -259,52 +260,45 @@ int apply_seccomp(void) {
 
 /*
  * ============================================================
- * drop_capabilities — strip all Linux capabilities from the child
+ * drop_capabilities — drop bounding and ambient capability sets
  * ============================================================
  *
- * The sandbox is launched as root because clone(CLONE_NEWNS|...),
- * pivot_root, mknod, and mount() all require CAP_SYS_ADMIN.  Once
- * the rootfs is set up and the child is ready to run the user
- * program, we no longer need any of those privileges.
+ * Despite the name, this function only handles the two cap sets
+ * that are preserved across a setuid() transition:
  *
- * Dropping capabilities from a uid-0 process requires care: by
- * default the kernel re-grants all capabilities to uid 0 on every
- * execve() unless SECBIT_NOROOT is set in the securebits.  So the
- * correct sequence is:
+ *   - bounding set  (cleared with PR_CAPBSET_DROP, one cap at a time)
+ *   - ambient set   (cleared with PR_CAP_AMBIENT_CLEAR_ALL)
  *
- *   1. prctl(PR_SET_SECUREBITS, SECBIT_NOROOT | SECBIT_NOROOT_LOCKED)
- *        — disable automatic cap regrant for uid 0 and lock that
- *          decision so the child cannot undo it.
- *   2. prctl(PR_CAPBSET_DROP, cap) for every cap 0..CAP_LAST_CAP
- *        — empty the bounding set so even execve of a file with
- *          file capabilities cannot gain privileges.
- *   3. prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, ...)
- *        — clear the ambient set on kernels that support it.
- *   4. capset() with zeroed permitted/effective/inheritable sets
- *        — drop the active capabilities held by this process right now.
+ * The active cap sets (permitted, effective, inheritable) are NOT
+ * touched here — they are cleared automatically by the kernel's
+ * setuid fixup when switch_to_nobody() transitions from uid 0 to
+ * a non-zero uid, which happens immediately after this function
+ * returns.  We intentionally do not call capset() here because
+ * doing so would drop CAP_SETUID/CAP_SETGID and prevent the
+ * subsequent setuid/setgid from succeeding.
  *
- * After this returns, the child runs with zero caps in every set
- * and the locked securebits prevent regaining any via exec.  The
- * uid is still 0, but the kernel treats it as unprivileged.
+ * After the full pipeline completes
+ * (drop_capabilities → switch_to_nobody → set_no_new_privs →
+ * apply_seccomp), the child has:
+ *
+ *   uid/gid = 65534,  bounding = {}, ambient = {}, permitted = {},
+ *   effective = {}, inheritable = {}, no_new_privs = 1,
+ *   seccomp = allowlist.
+ *
+ * Re-escalation is impossible: non-root uid blocks setuid(0),
+ * empty bounding set blocks file-cap-driven regain on execve,
+ * PR_SET_NO_NEW_PRIVS blocks any setuid binary, and the seccomp
+ * filter blocks the syscalls that would otherwise be bypass paths.
  */
 int drop_capabilities(void) {
-    /* Step 1: set and lock SECBIT_NOROOT so uid 0 no longer gets
-     * automatic capabilities on execve. */
-    unsigned long secbits =
-        SECBIT_NOROOT            | SECBIT_NOROOT_LOCKED |
-        SECBIT_NO_SETUID_FIXUP   | SECBIT_NO_SETUID_FIXUP_LOCKED |
-        SECBIT_KEEP_CAPS_LOCKED;
-    if (prctl(PR_SET_SECUREBITS, secbits, 0, 0, 0) == -1) {
-        fprintf(stderr, "drop_capabilities: PR_SET_SECUREBITS failed: %s\n",
-                strerror(errno));
-        return -1;
-    }
-
-    /* Step 2: drop bounding set.
+    /*
+     * Drop the bounding set.  CAP_LAST_CAP varies by kernel; iterate
+     * generously and stop on EINVAL (= "no such cap number").
      *
-     * CAP_LAST_CAP varies by kernel (currently ~40 on modern Linux) and
-     * the header-defined value may be stale if built on an older distro.
-     * Iterate generously and stop on EINVAL (= "no such cap number"). */
+     * Requires CAP_SETPCAP in the effective set, which we still have
+     * because this function runs before switch_to_nobody() and the
+     * kernel has not yet stripped our effective caps.
+     */
     for (int cap = 0; cap < 64; cap++) {
         if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) == -1) {
             if (errno == EINVAL) break;   /* walked past CAP_LAST_CAP */
@@ -315,11 +309,11 @@ int drop_capabilities(void) {
         }
     }
 
-    /* Step 3: clear ambient set.
-     *
-     * PR_CAP_AMBIENT was added in Linux 4.3.  On older kernels this
-     * prctl returns EINVAL, which we silently tolerate — nothing to
-     * clear on a kernel that doesn't have an ambient set. */
+    /*
+     * Clear the ambient set.  PR_CAP_AMBIENT was added in Linux 4.3;
+     * older kernels return EINVAL, which we silently tolerate —
+     * nothing to clear on a kernel without an ambient set.
+     */
     if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) == -1) {
         if (errno != EINVAL) {
             fprintf(stderr,
@@ -329,19 +323,64 @@ int drop_capabilities(void) {
         }
     }
 
-    /* Step 4: drop permitted/effective/inheritable via capset(2).
-     *
-     * _LINUX_CAPABILITY_VERSION_3 uses two 32-bit data words per set;
-     * zeroing every word drops every capability. pid=0 means "self". */
-    struct __user_cap_header_struct hdr = {
-        .version = _LINUX_CAPABILITY_VERSION_3,
-        .pid     = 0,
-    };
-    struct __user_cap_data_struct data[2];
-    memset(data, 0, sizeof(data));
+    return 0;
+}
 
-    if (syscall(SYS_capset, &hdr, data) == -1) {
-        fprintf(stderr, "drop_capabilities: capset failed: %s\n",
+
+/*
+ * ============================================================
+ * switch_to_nobody — become a non-privileged uid/gid
+ * ============================================================
+ *
+ * Transitions the process from uid 0 / gid 0 (inherited from the
+ * sandbox parent via clone) to uid 65534 / gid 65534 ("nobody"),
+ * with no supplementary groups.  This is the step that actually
+ * makes RLIMIT_NPROC apply: the kernel skips RLIMIT_NPROC entirely
+ * for real uid 0, so unless we drop to a non-zero uid the process
+ * cap from sandbox_limits.h has no effect.
+ *
+ * As a side effect, the kernel's uid-change fixup automatically
+ * clears the permitted, effective, and ambient capability sets on
+ * the setuid(0 → 65534) transition.  Combined with the bounding
+ * and ambient clears already performed by drop_capabilities(),
+ * this leaves the process with zero capabilities anywhere.
+ *
+ * Call order:
+ *   drop_capabilities()   — clear bounding + ambient (still root)
+ *   switch_to_nobody()    — this function
+ *   set_no_new_privs()    — prepare for seccomp load
+ *   apply_seccomp()       — install BPF filter
+ *
+ * Each sub-step must run in this order:
+ *   setgroups(0, NULL)  — drop supplementary groups; needs CAP_SETGID
+ *   setgid(65534)       — primary gid; needs CAP_SETGID
+ *   setuid(65534)       — real/effective/saved uid; needs CAP_SETUID
+ *
+ * Once setuid has run, we no longer have CAP_SETGID or CAP_SETUID,
+ * so the order cannot be reversed.
+ */
+int switch_to_nobody(void) {
+    /* Drop supplementary groups first so we don't carry them forward. */
+    if (setgroups(0, NULL) == -1) {
+        fprintf(stderr, "switch_to_nobody: setgroups(0) failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+
+    /* Primary group → 65534. */
+    if (setgid((gid_t)65534) == -1) {
+        fprintf(stderr, "switch_to_nobody: setgid(65534) failed: %s\n",
+                strerror(errno));
+        return -1;
+    }
+
+    /*
+     * Real, effective, and saved uid all → 65534.  This is the call
+     * that triggers the kernel's uid-change fixup and clears our
+     * active capabilities.
+     */
+    if (setuid((uid_t)65534) == -1) {
+        fprintf(stderr, "switch_to_nobody: setuid(65534) failed: %s\n",
                 strerror(errno));
         return -1;
     }
