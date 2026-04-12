@@ -17,6 +17,7 @@
 
 #include "sandbox.h"
 #include "rootfs.h"
+#include "sandbox_limits.h"
 
 #define PIDFILE "/tmp/sandbox.pid"
 
@@ -119,6 +120,52 @@ int sandbox_run(const char *rootfs_path, char *const argv[]) {
 
         if (mount_special_filesystems() == -1) {
             fprintf(stderr, "sandbox_run: mount_special_filesystems failed\n");
+            _exit(1);
+        }
+
+        /*
+         * M2 hardening pipeline. Order matters:
+         *
+         *   1. harden_proc          — still need CAP_SYS_ADMIN for mount()
+         *   2. apply_rlimits        — setrlimit is always permitted
+         *   3. drop_capabilities    — clear bounding + ambient cap sets
+         *                              (still root so CAP_SETPCAP is held)
+         *   4. switch_to_nobody     — setgid/setuid to 65534; kernel fixup
+         *                              clears remaining active caps and
+         *                              makes RLIMIT_NPROC start applying
+         *   5. set_no_new_privs     — required for seccomp_load from unpriv
+         *   6. apply_seccomp        — install BPF filter; must be LAST
+         *
+         * After apply_seccomp, only allowlisted syscalls work, so no
+         * further setup is possible — execve is the very next step.
+         */
+        if (harden_proc() == -1) {
+            fprintf(stderr, "sandbox_run: harden_proc failed\n");
+            _exit(1);
+        }
+
+        if (apply_rlimits() == -1) {
+            fprintf(stderr, "sandbox_run: apply_rlimits failed\n");
+            _exit(1);
+        }
+
+        if (drop_capabilities() == -1) {
+            fprintf(stderr, "sandbox_run: drop_capabilities failed\n");
+            _exit(1);
+        }
+
+        if (switch_to_nobody() == -1) {
+            fprintf(stderr, "sandbox_run: switch_to_nobody failed\n");
+            _exit(1);
+        }
+
+        if (set_no_new_privs() == -1) {
+            fprintf(stderr, "sandbox_run: set_no_new_privs failed\n");
+            _exit(1);
+        }
+
+        if (apply_seccomp() == -1) {
+            fprintf(stderr, "sandbox_run: apply_seccomp failed\n");
             _exit(1);
         }
 

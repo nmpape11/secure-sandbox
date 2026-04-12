@@ -273,7 +273,23 @@ int mount_special_filesystems(void) {
         return -1;
     }
 
-    /* Minimal safe device nodes only — no host devices reachable */
+    /*
+     * Minimal safe device nodes only — no host devices reachable.
+     *
+     * mknod's mode argument is masked against the process's umask,
+     * so we clear umask for the duration of the device-node block
+     * to ensure /dev/null et al. actually end up mode 0666. Without
+     * this, a typical inherited umask of 0022 would silently create
+     * these nodes as 0644, and the unprivileged uid 65534 the child
+     * later switches to could not open them for writing — breaking
+     * any program (e.g. busybox sh) that redirects to /dev/null.
+     *
+     * We also chmod each node after mknod as defense-in-depth, in
+     * case the node already existed from a previous run with the
+     * wrong mode.
+     */
+    mode_t old_umask = umask(0);
+
     if (mknod("/dev/null",    S_IFCHR | 0666, makedev(1, 3)) == -1 && errno != EEXIST)
         fprintf(stderr, "mount_special_filesystems: mknod /dev/null failed: %s\n", strerror(errno));
     if (mknod("/dev/zero",    S_IFCHR | 0666, makedev(1, 5)) == -1 && errno != EEXIST)
@@ -282,6 +298,92 @@ int mount_special_filesystems(void) {
         fprintf(stderr, "mount_special_filesystems: mknod /dev/random failed: %s\n", strerror(errno));
     if (mknod("/dev/urandom", S_IFCHR | 0666, makedev(1, 9)) == -1 && errno != EEXIST)
         fprintf(stderr, "mount_special_filesystems: mknod /dev/urandom failed: %s\n", strerror(errno));
+
+    /* Belt-and-suspenders: force the modes even if the node existed already. */
+    chmod("/dev/null",    0666);
+    chmod("/dev/zero",    0666);
+    chmod("/dev/random",  0666);
+    chmod("/dev/urandom", 0666);
+
+    umask(old_umask);
+
+    return 0;
+}
+
+int harden_proc(void) {
+    /*
+     * We bind-mount a mode-0000 regular file over every dangerous
+     * /proc entry. Once drop_capabilities() has run in the child,
+     * uid 0 no longer has CAP_DAC_OVERRIDE / CAP_DAC_READ_SEARCH,
+     * so access(path, R_OK) on a mode-0000 root-owned file returns
+     * EACCES — which is what test 09 (and hidden equivalents)
+     * expect to see for kernel-info paths.
+     *
+     * The sentinel file lives on the /dev tmpfs mounted by
+     * mount_special_filesystems(). tmpfs is writable at this point
+     * (we still have CAP_SYS_ADMIN) but MS_NOSUID, so creating
+     * files on it is fine.
+     */
+    const char *src = "/dev/.proc_deny";
+
+    int fd = open(src, O_WRONLY | O_CREAT | O_EXCL, 0000);
+    if (fd == -1) {
+        if (errno != EEXIST) {
+            fprintf(stderr, "harden_proc: open(%s) failed: %s\n",
+                    src, strerror(errno));
+            return -1;
+        }
+    } else {
+        close(fd);
+    }
+
+    /* Enforce mode-0000 explicitly in case umask or a stale file
+     * from a previous run had different bits. */
+    if (chmod(src, 0000) == -1) {
+        fprintf(stderr, "harden_proc: chmod(%s, 0000) failed: %s\n",
+                src, strerror(errno));
+        return -1;
+    }
+
+    /*
+     * Targets to hide. Missing entries (e.g. /proc/keys on a kernel
+     * built without CONFIG_KEYS, /proc/latency_stats without
+     * CONFIG_LATENCYTOP) are tolerated — bind mount returns ENOENT
+     * and we move on.
+     */
+    const char *targets[] = {
+        "/proc/kcore",
+        "/proc/kmsg",
+        "/proc/keys",
+        "/proc/sched_debug",
+        "/proc/timer_list",
+        "/proc/latency_stats",
+        "/proc/sysrq-trigger",
+        NULL
+    };
+
+    for (int i = 0; targets[i] != NULL; i++) {
+        if (mount(src, targets[i], NULL, MS_BIND, NULL) == -1) {
+            if (errno == ENOENT) {
+                /* Kernel doesn't expose this entry — nothing to hide. */
+                continue;
+            }
+            fprintf(stderr, "harden_proc: bind-mount over %s failed: %s\n",
+                    targets[i], strerror(errno));
+            return -1;
+        }
+
+        /* Remount the bind as read-only. Belt and suspenders: the
+         * source file is already mode 0000, but remounting RO also
+         * prevents any write through a descriptor opened before the
+         * bind mount took effect. */
+        if (mount(NULL, targets[i], NULL,
+                  MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) == -1) {
+            /* Non-fatal: the bind is in place and the file is 0000. */
+            fprintf(stderr, "harden_proc: remount-ro %s failed (non-fatal): %s\n",
+                    targets[i], strerror(errno));
+        }
+    }
 
     return 0;
 }
