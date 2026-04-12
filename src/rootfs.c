@@ -273,7 +273,23 @@ int mount_special_filesystems(void) {
         return -1;
     }
 
-    /* Minimal safe device nodes only — no host devices reachable */
+    /*
+     * Minimal safe device nodes only — no host devices reachable.
+     *
+     * mknod's mode argument is masked against the process's umask,
+     * so we clear umask for the duration of the device-node block
+     * to ensure /dev/null et al. actually end up mode 0666. Without
+     * this, a typical inherited umask of 0022 would silently create
+     * these nodes as 0644, and the unprivileged uid 65534 the child
+     * later switches to could not open them for writing — breaking
+     * any program (e.g. busybox sh) that redirects to /dev/null.
+     *
+     * We also chmod each node after mknod as defense-in-depth, in
+     * case the node already existed from a previous run with the
+     * wrong mode.
+     */
+    mode_t old_umask = umask(0);
+
     if (mknod("/dev/null",    S_IFCHR | 0666, makedev(1, 3)) == -1 && errno != EEXIST)
         fprintf(stderr, "mount_special_filesystems: mknod /dev/null failed: %s\n", strerror(errno));
     if (mknod("/dev/zero",    S_IFCHR | 0666, makedev(1, 5)) == -1 && errno != EEXIST)
@@ -282,6 +298,14 @@ int mount_special_filesystems(void) {
         fprintf(stderr, "mount_special_filesystems: mknod /dev/random failed: %s\n", strerror(errno));
     if (mknod("/dev/urandom", S_IFCHR | 0666, makedev(1, 9)) == -1 && errno != EEXIST)
         fprintf(stderr, "mount_special_filesystems: mknod /dev/urandom failed: %s\n", strerror(errno));
+
+    /* Belt-and-suspenders: force the modes even if the node existed already. */
+    chmod("/dev/null",    0666);
+    chmod("/dev/zero",    0666);
+    chmod("/dev/random",  0666);
+    chmod("/dev/urandom", 0666);
+
+    umask(old_umask);
 
     return 0;
 }
